@@ -1,0 +1,2067 @@
+import os
+import asyncio
+import aiohttp
+import discord
+
+from datetime import datetime, date
+from zoneinfo import ZoneInfo
+
+from aiohttp import web
+from discord.ext import commands, tasks
+
+
+# ============================================================
+# DISCORD BOT TOKEN
+# ============================================================
+#
+# DO NOT PUT YOUR TOKEN DIRECTLY IN THIS FILE.
+#
+# Set this environment variable on your web hosting service:
+#
+# DISCORD_TOKEN=YOUR_NEW_DISCORD_BOT_TOKEN
+#
+# ============================================================
+
+TOKEN = os.getenv("DISCORD_TOKEN")
+
+if not TOKEN:
+    raise RuntimeError(
+        "DISCORD_TOKEN environment variable is not set."
+    )
+
+
+# ============================================================
+# ROLE TO PING
+# ============================================================
+
+ROLE_ID = 1538825326740766760
+
+
+# ============================================================
+# DISCORD CHANNELS
+# ============================================================
+
+# NFL SCORES
+SCORES_CHANNEL_ID = 1538785424477126777
+
+# NFL STANDINGS
+STANDINGS_CHANNEL_ID = 1538785524469334036
+
+# NFL HEADLINES
+HEADLINES_CHANNEL_ID = 1296151328862634128
+
+
+# ============================================================
+# FAVORITE TEAMS
+# ============================================================
+
+FAVORITE_TEAMS = {
+    "SF": "San Francisco 49ers",
+    "DET": "Detroit Lions",
+    "KC": "Kansas City Chiefs",
+    "CIN": "Cincinnati Bengals",
+    "BUF": "Buffalo Bills",
+}
+
+
+# ============================================================
+# FAVORITE TEAM GAME ALERT CHANNEL
+# ============================================================
+
+GAME_START_CHANNEL_ID = SCORES_CHANNEL_ID
+
+
+# ============================================================
+# HOW OFTEN TO CHECK FOR GAME STARTS
+# ============================================================
+
+GAME_CHECK_SECONDS = 30
+
+
+# ============================================================
+# TIMEZONE
+# ============================================================
+
+TIMEZONE = "America/New_York"
+
+timezone = ZoneInfo(TIMEZONE)
+
+
+# ============================================================
+# NFL SEASON
+# ============================================================
+
+NFL_SEASON = 2026
+
+
+# ============================================================
+# NFL SCORE DATE RANGE
+# ============================================================
+
+START_DATE = date(2026, 9, 9)
+
+END_DATE = date(2027, 1, 10)
+
+
+# ============================================================
+# EXTRA SCORE DATES
+# ============================================================
+
+EXTRA_DATES = {
+
+    date(2026, 9, 9),
+
+    date(2026, 11, 25),
+
+    date(2026, 11, 27),
+
+    date(2026, 12, 19),
+
+    date(2026, 12, 25),
+}
+
+
+# ============================================================
+# SCORE SEND TIME
+# ============================================================
+
+# 11:00 PM Eastern
+
+SCORE_SEND_HOUR = 23
+
+SCORE_SEND_MINUTE = 0
+
+
+# ============================================================
+# STANDINGS SEND TIME
+# ============================================================
+
+# Tuesday at 12:00 PM Eastern
+
+STANDINGS_SEND_HOUR = 12
+
+STANDINGS_SEND_MINUTE = 0
+
+
+# ============================================================
+# HEADLINES SEND TIME
+# ============================================================
+
+# Every day at 11:00 PM Eastern
+
+HEADLINES_SEND_HOUR = 23
+
+HEADLINES_SEND_MINUTE = 0
+
+
+# ============================================================
+# DISCORD INTENTS
+# ============================================================
+
+intents = discord.Intents.default()
+
+intents.message_content = True
+
+
+# ============================================================
+# CREATE BOT
+# ============================================================
+
+bot = commands.Bot(
+    command_prefix="!",
+    intents=intents
+)
+
+
+# ============================================================
+# DUPLICATE PREVENTION
+# ============================================================
+
+last_score_sent_date = None
+
+last_standings_sent_date = None
+
+last_headlines_sent_date = None
+
+
+# ============================================================
+# GAME START DUPLICATE PREVENTION
+# ============================================================
+
+game_start_pings_sent = set()
+
+
+# ============================================================
+# HTTP SESSION
+# ============================================================
+
+http_session = None
+
+
+# ============================================================
+# ESPN JSON REQUEST
+# ============================================================
+
+async def get_json(url, params=None):
+
+    global http_session
+
+    timeout = aiohttp.ClientTimeout(
+        total=15
+    )
+
+    try:
+
+        # ----------------------------------------------------
+        # CREATE SHARED SESSION IF NEEDED
+        # ----------------------------------------------------
+
+        if (
+            http_session is None
+            or http_session.closed
+        ):
+
+            http_session = aiohttp.ClientSession(
+                timeout=timeout
+            )
+
+        # ----------------------------------------------------
+        # MAKE REQUEST
+        # ----------------------------------------------------
+
+        async with http_session.get(
+            url,
+            params=params
+        ) as response:
+
+            if response.status != 200:
+
+                print(
+                    f"ESPN returned HTTP "
+                    f"{response.status}"
+                )
+
+                return None
+
+            return await response.json()
+
+    except aiohttp.ClientError as error:
+
+        print(
+            f"ESPN connection error: {error}"
+        )
+
+        return None
+
+    except asyncio.TimeoutError:
+
+        print(
+            "ESPN request timed out."
+        )
+
+        return None
+
+    except Exception as error:
+
+        print(
+            f"ESPN request error: {error}"
+        )
+
+        return None
+
+
+# ============================================================
+# NFL SCORES
+# ============================================================
+
+async def get_nfl_scores(today):
+
+    date_string = today.strftime(
+        "%Y%m%d"
+    )
+
+    url = (
+        "https://site.api.espn.com/apis/site/v2/"
+        "sports/football/nfl/scoreboard"
+    )
+
+    params = {
+        "dates": date_string
+    }
+
+    data = await get_json(
+        url,
+        params
+    )
+
+    if data is None:
+
+        return None
+
+    events = data.get(
+        "events",
+        []
+    )
+
+    # --------------------------------------------------------
+    # NO GAMES
+    # --------------------------------------------------------
+
+    if not events:
+
+        return (
+            "🏈 **NFL SCORES**\n\n"
+            f"📅 {today.strftime('%A, %B %d, %Y')}\n\n"
+            "There are no NFL games scheduled "
+            "for today."
+        )
+
+    lines = []
+
+    lines.append(
+        "🏈 **NFL SCORES**"
+    )
+
+    lines.append(
+        f"📅 {today.strftime('%A, %B %d, %Y')}"
+    )
+
+    lines.append("")
+
+    # --------------------------------------------------------
+    # EACH GAME
+    # --------------------------------------------------------
+
+    for event in events:
+
+        competitions = event.get(
+            "competitions",
+            []
+        )
+
+        if not competitions:
+
+            continue
+
+        competition = competitions[0]
+
+        competitors = competition.get(
+            "competitors",
+            []
+        )
+
+        home_team = None
+
+        away_team = None
+
+        for competitor in competitors:
+
+            team = competitor.get(
+                "team",
+                {}
+            )
+
+            team_name = team.get(
+                "displayName",
+                "Unknown Team"
+            )
+
+            score = competitor.get(
+                "score",
+                "0"
+            )
+
+            team_info = {
+                "name": team_name,
+                "score": score
+            }
+
+            if competitor.get(
+                "homeAway"
+            ) == "home":
+
+                home_team = team_info
+
+            elif competitor.get(
+                "homeAway"
+            ) == "away":
+
+                away_team = team_info
+
+        if (
+            home_team is None
+            or away_team is None
+        ):
+
+            continue
+
+        # ----------------------------------------------------
+        # GAME STATUS
+        # ----------------------------------------------------
+
+        status = event.get(
+            "status",
+            {}
+        )
+
+        status_type = status.get(
+            "type",
+            {}
+        )
+
+        state = status_type.get(
+            "state",
+            ""
+        )
+
+        detail = status_type.get(
+            "detail",
+            ""
+        )
+
+        # ----------------------------------------------------
+        # FINAL
+        # ----------------------------------------------------
+
+        if state == "post":
+
+            lines.append(
+                f"**{away_team['name']}** "
+                f"**{away_team['score']}**"
+            )
+
+            lines.append(
+                f"**{home_team['name']}** "
+                f"**{home_team['score']}**"
+            )
+
+            lines.append(
+                f"✅ {detail}"
+            )
+
+        # ----------------------------------------------------
+        # LIVE
+        # ----------------------------------------------------
+
+        elif state == "in":
+
+            lines.append(
+                "🔴 **LIVE**"
+            )
+
+            lines.append(
+                f"**{away_team['name']}** "
+                f"**{away_team['score']}**"
+            )
+
+            lines.append(
+                f"**{home_team['name']}** "
+                f"**{home_team['score']}**"
+            )
+
+            lines.append(
+                f"⏱️ {detail}"
+            )
+
+        # ----------------------------------------------------
+        # UPCOMING
+        # ----------------------------------------------------
+
+        else:
+
+            lines.append(
+                f"🕐 **{detail}**"
+            )
+
+            lines.append(
+                f"{away_team['name']} "
+                f"vs. "
+                f"{home_team['name']}"
+            )
+
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# ALL 32 NFL STANDINGS
+# ============================================================
+
+async def get_nfl_standings():
+
+    url = (
+        "https://site.api.espn.com/apis/v2/"
+        "sports/football/nfl/standings"
+    )
+
+    params = {
+        "season": NFL_SEASON
+    }
+
+    data = await get_json(
+        url,
+        params
+    )
+
+    if data is None:
+
+        return None
+
+    conferences = data.get(
+        "children",
+        []
+    )
+
+    afc = None
+
+    nfc = None
+
+    # --------------------------------------------------------
+    # FIND AFC / NFC
+    # --------------------------------------------------------
+
+    for conference in conferences:
+
+        name = conference.get(
+            "name",
+            ""
+        ).upper()
+
+        abbreviation = conference.get(
+            "abbreviation",
+            ""
+        ).upper()
+
+        if (
+            "AFC" in name
+            or abbreviation == "AFC"
+        ):
+
+            afc = conference
+
+        elif (
+            "NFC" in name
+            or abbreviation == "NFC"
+        ):
+
+            nfc = conference
+
+    if afc is None:
+
+        print(
+            "Could not find AFC standings."
+        )
+
+    if nfc is None:
+
+        print(
+            "Could not find NFC standings."
+        )
+
+    if (
+        afc is None
+        or nfc is None
+    ):
+
+        return None
+
+    # ========================================================
+    # FORMAT CONFERENCE
+    # ========================================================
+
+    def format_conference(
+        conference,
+        conference_name
+    ):
+
+        lines = []
+
+        lines.append(
+            f"🏆 **{conference_name}**"
+        )
+
+        lines.append("")
+
+        divisions = conference.get(
+            "children",
+            []
+        )
+
+        # ----------------------------------------------------
+        # DIVISIONS
+        # ----------------------------------------------------
+
+        for division in divisions:
+
+            division_name = division.get(
+                "name",
+                "Division"
+            )
+
+            lines.append(
+                f"**{division_name}**"
+            )
+
+            lines.append("")
+
+            standings_data = division.get(
+                "standings",
+                {}
+            )
+
+            entries = standings_data.get(
+                "entries",
+                []
+            )
+
+            # ------------------------------------------------
+            # BACKUP FORMAT
+            # ------------------------------------------------
+
+            if not entries:
+
+                entries = division.get(
+                    "entries",
+                    []
+                )
+
+            # ------------------------------------------------
+            # ALL TEAMS
+            # ------------------------------------------------
+
+            for entry in entries:
+
+                team = entry.get(
+                    "team",
+                    {}
+                )
+
+                team_name = team.get(
+                    "displayName",
+                    "Unknown Team"
+                )
+
+                abbreviation = team.get(
+                    "abbreviation",
+                    ""
+                )
+
+                stats = {}
+
+                for stat in entry.get(
+                    "stats",
+                    []
+                ):
+
+                    stat_name = stat.get(
+                        "name",
+                        ""
+                    )
+
+                    display_value = stat.get(
+                        "displayValue",
+                        ""
+                    )
+
+                    value = stat.get(
+                        "value",
+                        ""
+                    )
+
+                    stats[stat_name] = (
+                        display_value
+                        if display_value != ""
+                        else value
+                    )
+
+                wins = (
+                    stats.get("wins")
+                    or "0"
+                )
+
+                losses = (
+                    stats.get("losses")
+                    or "0"
+                )
+
+                ties = (
+                    stats.get("ties")
+                    or "0"
+                )
+
+                win_percent = (
+                    stats.get("winPercent")
+                    or stats.get("winningPct")
+                    or "0.000"
+                )
+
+                games_behind = (
+                    stats.get("gamesBehind")
+                    or "-"
+                )
+
+                lines.append(
+                    f"**{abbreviation}** "
+                    f"{team_name} — "
+                    f"**{wins}-{losses}-{ties}** "
+                    f"({win_percent}) "
+                    f"GB: {games_behind}"
+                )
+
+            lines.append("")
+
+        return "\n".join(lines)
+
+    # ========================================================
+    # BUILD STANDINGS
+    # ========================================================
+
+    lines = []
+
+    lines.append(
+        f"🏆 **NFL STANDINGS — "
+        f"{NFL_SEASON} SEASON**"
+    )
+
+    lines.append(
+        "📊 **ALL 32 NFL TEAMS**"
+    )
+
+    lines.append("")
+
+    # AFC first
+
+    lines.append(
+        format_conference(
+            afc,
+            "AFC"
+        )
+    )
+
+    lines.append("")
+
+    # NFC second
+
+    lines.append(
+        format_conference(
+            nfc,
+            "NFC"
+        )
+    )
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# ESPN NFL HEADLINES
+# ============================================================
+
+async def get_nfl_headlines():
+
+    url = (
+        "https://site.api.espn.com/apis/site/v2/"
+        "sports/football/nfl/news"
+    )
+
+    params = {
+        "limit": 10
+    }
+
+    data = await get_json(
+        url,
+        params
+    )
+
+    if data is None:
+
+        return None
+
+    articles = data.get(
+        "articles",
+        []
+    )
+
+    if not articles:
+
+        return (
+            "📰 **NFL HEADLINES**\n\n"
+            "No NFL headlines are available "
+            "right now."
+        )
+
+    lines = []
+
+    lines.append(
+        "📰 **NFL HEADLINES**"
+    )
+
+    lines.append(
+        f"📅 "
+        f"{datetime.now(timezone).strftime('%A, %B %d, %Y')}"
+    )
+
+    lines.append("")
+
+    # --------------------------------------------------------
+    # LATEST FIVE HEADLINES
+    # --------------------------------------------------------
+
+    for article in articles[:5]:
+
+        headline = article.get(
+            "headline",
+            "NFL News"
+        )
+
+        description = article.get(
+            "description",
+            ""
+        )
+
+        links = article.get(
+            "links",
+            {}
+        )
+
+        web_link = (
+            links
+            .get(
+                "web",
+                {}
+            )
+            .get(
+                "href"
+            )
+        )
+
+        if web_link:
+
+            lines.append(
+                f"🏈 **[{headline}]"
+                f"({web_link})**"
+            )
+
+        else:
+
+            lines.append(
+                f"🏈 **{headline}**"
+            )
+
+        if description:
+
+            description = (
+                description
+                .replace(
+                    "\n",
+                    " "
+                )
+            )
+
+            if len(description) > 250:
+
+                description = (
+                    description[:247]
+                    + "..."
+                )
+
+            lines.append(
+                description
+            )
+
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# CHECK SCORE PING DAY
+# ============================================================
+
+def is_score_ping_day(today):
+
+    # --------------------------------------------------------
+    # MUST BE WITHIN SEASON DATE RANGE
+    # --------------------------------------------------------
+
+    if not (
+        START_DATE <= today <= END_DATE
+    ):
+
+        return False
+
+    # --------------------------------------------------------
+    # EXTRA DATES
+    # --------------------------------------------------------
+
+    if today in EXTRA_DATES:
+
+        return True
+
+    # --------------------------------------------------------
+    # MONDAY / THURSDAY / SUNDAY
+    # --------------------------------------------------------
+
+    if today.weekday() in (
+        0,
+        3,
+        6
+    ):
+
+        return True
+
+    return False
+
+
+# ============================================================
+# SPLIT LONG DISCORD MESSAGES
+# ============================================================
+
+def split_message(
+    message,
+    max_length=1900
+):
+
+    chunks = []
+
+    while len(message) > max_length:
+
+        split_point = message.rfind(
+            "\n",
+            0,
+            max_length
+        )
+
+        if split_point == -1:
+
+            split_point = max_length
+
+        chunks.append(
+            message[:split_point]
+        )
+
+        message = (
+            message[
+                split_point:
+            ]
+            .lstrip()
+        )
+
+    if message:
+
+        chunks.append(
+            message
+        )
+
+    return chunks
+
+
+# ============================================================
+# SEND LONG MESSAGE
+# ============================================================
+
+async def send_message(
+    channel,
+    message
+):
+
+    chunks = split_message(
+        message
+    )
+
+    for chunk in chunks:
+
+        await channel.send(
+            chunk,
+            allowed_mentions=discord.AllowedMentions(
+                roles=True
+            )
+        )
+
+
+# ============================================================
+# FAVORITE TEAM GAME START CHECK
+# ============================================================
+
+async def check_favorite_team_games():
+
+    now = datetime.now(
+        timezone
+    )
+
+    today = now.date()
+
+    # --------------------------------------------------------
+    # ONLY CHECK DURING NFL SEASON
+    # --------------------------------------------------------
+
+    if not (
+        START_DATE <= today <= END_DATE
+    ):
+
+        return
+
+    date_string = today.strftime(
+        "%Y%m%d"
+    )
+
+    url = (
+        "https://site.api.espn.com/apis/site/v2/"
+        "sports/football/nfl/scoreboard"
+    )
+
+    params = {
+        "dates": date_string
+    }
+
+    data = await get_json(
+        url,
+        params
+    )
+
+    if data is None:
+
+        return
+
+    events = data.get(
+        "events",
+        []
+    )
+
+    # --------------------------------------------------------
+    # CHECK EVERY GAME TODAY
+    # --------------------------------------------------------
+
+    for event in events:
+
+        game_id = event.get(
+            "id"
+        )
+
+        if not game_id:
+
+            continue
+
+        # ----------------------------------------------------
+        # DON'T PING SAME GAME TWICE
+        # ----------------------------------------------------
+
+        if game_id in game_start_pings_sent:
+
+            continue
+
+        competitions = event.get(
+            "competitions",
+            []
+        )
+
+        if not competitions:
+
+            continue
+
+        competition = competitions[0]
+
+        competitors = competition.get(
+            "competitors",
+            []
+        )
+
+        favorite_team_name = None
+
+        home_team = None
+
+        away_team = None
+
+        # ----------------------------------------------------
+        # FIND TEAMS
+        # ----------------------------------------------------
+
+        for competitor in competitors:
+
+            team = competitor.get(
+                "team",
+                {}
+            )
+
+            abbreviation = team.get(
+                "abbreviation",
+                ""
+            ).upper()
+
+            team_name = team.get(
+                "displayName",
+                "Unknown Team"
+            )
+
+            # ------------------------------------------------
+            # FAVORITE TEAM
+            # ------------------------------------------------
+
+            if abbreviation in FAVORITE_TEAMS:
+
+                favorite_team_name = (
+                    FAVORITE_TEAMS[
+                        abbreviation
+                    ]
+                )
+
+            # ------------------------------------------------
+            # HOME
+            # ------------------------------------------------
+
+            if competitor.get(
+                "homeAway"
+            ) == "home":
+
+                home_team = (
+                    team_name,
+                    abbreviation
+                )
+
+            # ------------------------------------------------
+            # AWAY
+            # ------------------------------------------------
+
+            elif competitor.get(
+                "homeAway"
+            ) == "away":
+
+                away_team = (
+                    team_name,
+                    abbreviation
+                )
+
+        # ----------------------------------------------------
+        # NOT FAVORITE TEAM GAME
+        # ----------------------------------------------------
+
+        if favorite_team_name is None:
+
+            continue
+
+        if (
+            home_team is None
+            or away_team is None
+        ):
+
+            continue
+
+        # ----------------------------------------------------
+        # DETERMINE GAME START
+        # ----------------------------------------------------
+
+        game_started = False
+
+        event_date_string = event.get(
+            "date"
+        )
+
+        if event_date_string:
+
+            try:
+
+                game_datetime = (
+                    datetime.fromisoformat(
+                        event_date_string.replace(
+                            "Z",
+                            "+00:00"
+                        )
+                    )
+                )
+
+                game_datetime_local = (
+                    game_datetime.astimezone(
+                        timezone
+                    )
+                )
+
+                if now >= game_datetime_local:
+
+                    game_started = True
+
+            except ValueError:
+
+                pass
+
+        # ----------------------------------------------------
+        # ALSO USE ESPN GAME STATUS
+        # ----------------------------------------------------
+
+        status = event.get(
+            "status",
+            {}
+        )
+
+        status_type = status.get(
+            "type",
+            {}
+        )
+
+        state = status_type.get(
+            "state",
+            ""
+        )
+
+        if state in (
+            "in",
+            "post"
+        ):
+
+            game_started = True
+
+        # ----------------------------------------------------
+        # GAME HAS NOT STARTED
+        # ----------------------------------------------------
+
+        if not game_started:
+
+            continue
+
+        # ----------------------------------------------------
+        # FIND CHANNEL
+        # ----------------------------------------------------
+
+        channel = bot.get_channel(
+            GAME_START_CHANNEL_ID
+        )
+
+        if channel is None:
+
+            print(
+                "Game start channel not found."
+            )
+
+            continue
+
+        # ----------------------------------------------------
+        # SEND ROLE PING
+        # ----------------------------------------------------
+
+        message = (
+            f"<@&{ROLE_ID}>\n\n"
+            f"🚨 **GAME TIME!** 🚨\n\n"
+            f"🏈 **{favorite_team_name}** "
+            f"are playing NOW!\n\n"
+            f"**{away_team[0]}** "
+            f"vs. "
+            f"**{home_team[0]}**\n\n"
+            f"🔥 Let's go "
+            f"**{favorite_team_name}**!"
+        )
+
+        try:
+
+            await channel.send(
+                message,
+                allowed_mentions=discord.AllowedMentions(
+                    roles=True
+                )
+            )
+
+            game_start_pings_sent.add(
+                game_id
+            )
+
+            print(
+                "----------------------------------------"
+            )
+
+            print(
+                "FAVORITE TEAM GAME START PING SENT"
+            )
+
+            print(
+                f"Team: {favorite_team_name}"
+            )
+
+            print(
+                f"Game: {away_team[0]} "
+                f"vs. "
+                f"{home_team[0]}"
+            )
+
+            print(
+                f"Game ID: {game_id}"
+            )
+
+            print(
+                "----------------------------------------"
+            )
+
+        except discord.Forbidden:
+
+            print(
+                "NO PERMISSION to send "
+                "game-start ping."
+            )
+
+        except discord.HTTPException as error:
+
+            print(
+                f"Discord error sending "
+                f"game-start ping: {error}"
+            )
+
+
+# ============================================================
+# MAIN DAILY TASK
+# ============================================================
+
+@tasks.loop(minutes=1)
+async def daily_tasks():
+
+    global last_score_sent_date
+    global last_standings_sent_date
+    global last_headlines_sent_date
+
+    now = datetime.now(
+        timezone
+    )
+
+    today = now.date()
+
+    # ========================================================
+    # NFL SCORES
+    # ========================================================
+
+    if (
+        is_score_ping_day(today)
+        and now.hour == SCORE_SEND_HOUR
+        and now.minute == SCORE_SEND_MINUTE
+        and last_score_sent_date != today
+    ):
+
+        print(
+            f"Getting NFL scores for {today}..."
+        )
+
+        scores = await get_nfl_scores(
+            today
+        )
+
+        channel = bot.get_channel(
+            SCORES_CHANNEL_ID
+        )
+
+        if channel is not None:
+
+            if scores is None:
+
+                message = (
+                    f"<@&{ROLE_ID}>\n"
+                    "⚠️ Unable to retrieve "
+                    "NFL scores from ESPN."
+                )
+
+            else:
+
+                message = (
+                    f"<@&{ROLE_ID}>\n"
+                    f"{scores}"
+                )
+
+            try:
+
+                await send_message(
+                    channel,
+                    message
+                )
+
+                last_score_sent_date = today
+
+                print(
+                    "NFL scores sent."
+                )
+
+            except Exception as error:
+
+                print(
+                    f"Error sending NFL scores: "
+                    f"{error}"
+                )
+
+        else:
+
+            print(
+                "Scores channel not found."
+            )
+
+    # ========================================================
+    # TUESDAY STANDINGS
+    # ========================================================
+
+    if (
+        today.weekday() == 1
+        and now.hour == STANDINGS_SEND_HOUR
+        and now.minute == STANDINGS_SEND_MINUTE
+        and last_standings_sent_date != today
+    ):
+
+        print(
+            f"Getting all NFL standings for {today}..."
+        )
+
+        standings = await get_nfl_standings()
+
+        channel = bot.get_channel(
+            STANDINGS_CHANNEL_ID
+        )
+
+        if channel is not None:
+
+            if standings is None:
+
+                message = (
+                    f"<@&{ROLE_ID}>\n"
+                    "⚠️ Unable to retrieve "
+                    "NFL standings from ESPN."
+                )
+
+            else:
+
+                message = (
+                    f"<@&{ROLE_ID}>\n"
+                    f"{standings}"
+                )
+
+            try:
+
+                await send_message(
+                    channel,
+                    message
+                )
+
+                last_standings_sent_date = today
+
+                print(
+                    "All 32 NFL standings sent."
+                )
+
+            except Exception as error:
+
+                print(
+                    f"Error sending standings: "
+                    f"{error}"
+                )
+
+        else:
+
+            print(
+                "Standings channel not found."
+            )
+
+    # ========================================================
+    # DAILY ESPN HEADLINES
+    # ========================================================
+
+    if (
+        now.hour == HEADLINES_SEND_HOUR
+        and now.minute == HEADLINES_SEND_MINUTE
+        and last_headlines_sent_date != today
+    ):
+
+        print(
+            f"Getting ESPN NFL headlines for {today}..."
+        )
+
+        headlines = await get_nfl_headlines()
+
+        channel = bot.get_channel(
+            HEADLINES_CHANNEL_ID
+        )
+
+        if channel is not None:
+
+            if headlines is None:
+
+                message = (
+                    f"<@&{ROLE_ID}>\n"
+                    "⚠️ Unable to retrieve "
+                    "NFL headlines from ESPN."
+                )
+
+            else:
+
+                message = (
+                    f"<@&{ROLE_ID}>\n"
+                    f"{headlines}"
+                )
+
+            try:
+
+                await send_message(
+                    channel,
+                    message
+                )
+
+                last_headlines_sent_date = today
+
+                print(
+                    "ESPN NFL headlines sent."
+                )
+
+            except Exception as error:
+
+                print(
+                    f"Error sending headlines: "
+                    f"{error}"
+                )
+
+        else:
+
+            print(
+                "Headlines channel not found."
+            )
+
+
+# ============================================================
+# FAVORITE TEAM GAME CHECKER
+# ============================================================
+
+@tasks.loop(seconds=GAME_CHECK_SECONDS)
+async def favorite_team_game_checker():
+
+    await check_favorite_team_games()
+
+
+# ============================================================
+# WAIT FOR BOT BEFORE DAILY TASK
+# ============================================================
+
+@daily_tasks.before_loop
+async def before_daily_tasks():
+
+    await bot.wait_until_ready()
+
+
+# ============================================================
+# WAIT FOR BOT BEFORE GAME CHECKER
+# ============================================================
+
+@favorite_team_game_checker.before_loop
+async def before_favorite_team_game_checker():
+
+    await bot.wait_until_ready()
+
+
+# ============================================================
+# BOT READY
+# ============================================================
+
+@bot.event
+async def on_ready():
+
+    print("")
+    print(
+        "========================================"
+    )
+
+    print(
+        "       NFL DISCORD BOT IS ONLINE"
+    )
+
+    print(
+        "========================================"
+    )
+
+    print(
+        f"Logged in as: {bot.user}"
+    )
+
+    print(
+        f"Connected to {len(bot.guilds)} server(s)"
+    )
+
+    print(
+        f"Scores channel: {SCORES_CHANNEL_ID}"
+    )
+
+    print(
+        f"Standings channel: {STANDINGS_CHANNEL_ID}"
+    )
+
+    print(
+        f"Headlines channel: {HEADLINES_CHANNEL_ID}"
+    )
+
+    print(
+        f"Game alert channel: "
+        f"{GAME_START_CHANNEL_ID}"
+    )
+
+    print(
+        f"Role ID: {ROLE_ID}"
+    )
+
+    print(
+        "Favorite teams:"
+    )
+
+    for team in FAVORITE_TEAMS.values():
+
+        print(
+            f"  - {team}"
+        )
+
+    print(
+        "========================================"
+    )
+
+    # --------------------------------------------------------
+    # START DAILY TASK
+    # --------------------------------------------------------
+
+    if not daily_tasks.is_running():
+
+        daily_tasks.start()
+
+        print(
+            "Daily task started."
+        )
+
+    # --------------------------------------------------------
+    # START FAVORITE TEAM CHECKER
+    # --------------------------------------------------------
+
+    if not favorite_team_game_checker.is_running():
+
+        favorite_team_game_checker.start()
+
+        print(
+            "Favorite team game checker started."
+        )
+
+
+# ============================================================
+# BASIC BOT TEST
+# ============================================================
+
+@bot.command()
+async def nfltest(ctx):
+
+    await ctx.send(
+        "🏈 **NFL bot is working!**"
+    )
+
+
+# ============================================================
+# TEST ALL SYSTEMS
+# ============================================================
+
+@bot.command()
+async def testall(ctx):
+
+    print("")
+    print(
+        "========================================"
+    )
+
+    print(
+        "STARTING FULL NFL BOT TEST"
+    )
+
+    print(
+        "========================================"
+    )
+
+    # ========================================================
+    # TEST SCORES
+    # ========================================================
+
+    scores_channel = bot.get_channel(
+        SCORES_CHANNEL_ID
+    )
+
+    if scores_channel is not None:
+
+        scores = await get_nfl_scores(
+            datetime.now(timezone).date()
+        )
+
+        if scores is None:
+
+            scores = (
+                "⚠️ ESPN scores could "
+                "not be retrieved."
+            )
+
+        test_scores = (
+            f"<@&{ROLE_ID}>\n\n"
+            "🧪 **TEST — NFL SCORES**\n\n"
+            f"{scores}"
+        )
+
+        await send_message(
+            scores_channel,
+            test_scores
+        )
+
+        print(
+            "Scores test complete."
+        )
+
+    else:
+
+        print(
+            "Scores channel not found."
+        )
+
+    # ========================================================
+    # TEST STANDINGS
+    # ========================================================
+
+    standings_channel = bot.get_channel(
+        STANDINGS_CHANNEL_ID
+    )
+
+    if standings_channel is not None:
+
+        standings = await get_nfl_standings()
+
+        if standings is None:
+
+            standings = (
+                "⚠️ ESPN standings could "
+                "not be retrieved."
+            )
+
+        test_standings = (
+            f"<@&{ROLE_ID}>\n\n"
+            "🧪 **TEST — ALL 32 NFL STANDINGS**\n\n"
+            f"{standings}"
+        )
+
+        await send_message(
+            standings_channel,
+            test_standings
+        )
+
+        print(
+            "Standings test complete."
+        )
+
+    else:
+
+        print(
+            "Standings channel not found."
+        )
+
+    # ========================================================
+    # TEST HEADLINES
+    # ========================================================
+
+    headlines_channel = bot.get_channel(
+        HEADLINES_CHANNEL_ID
+    )
+
+    if headlines_channel is not None:
+
+        headlines = await get_nfl_headlines()
+
+        if headlines is None:
+
+            headlines = (
+                "⚠️ ESPN headlines could "
+                "not be retrieved."
+            )
+
+        test_headlines = (
+            f"<@&{ROLE_ID}>\n\n"
+            "🧪 **TEST — ESPN NFL HEADLINES**\n\n"
+            f"{headlines}"
+        )
+
+        await send_message(
+            headlines_channel,
+            test_headlines
+        )
+
+        print(
+            "Headlines test complete."
+        )
+
+    else:
+
+        print(
+            "Headlines channel not found."
+        )
+
+    # ========================================================
+    # TEST FAVORITE TEAM GAME ALERT
+    # ========================================================
+
+    game_channel = bot.get_channel(
+        GAME_START_CHANNEL_ID
+    )
+
+    if game_channel is not None:
+
+        test_game = (
+            f"<@&{ROLE_ID}>\n\n"
+            "🧪 **TEST — FAVORITE TEAM GAME ALERT**\n\n"
+            "🚨 **GAME TIME!** 🚨\n\n"
+            "🏈 **San Francisco 49ers** "
+            "are playing NOW!\n\n"
+            "**San Francisco 49ers** "
+            "vs. "
+            "**Detroit Lions**\n\n"
+            "🔥 Let's go **49ers**!\n\n"
+            "This is a TEST only."
+        )
+
+        await game_channel.send(
+            test_game,
+            allowed_mentions=discord.AllowedMentions(
+                roles=True
+            )
+        )
+
+        print(
+            "Favorite team game test complete."
+        )
+
+    else:
+
+        print(
+            "Game alert channel not found."
+        )
+
+    # ========================================================
+    # FINISHED
+    # ========================================================
+
+    await ctx.send(
+        "✅ **FULL NFL BOT TEST COMPLETE!**\n\n"
+        "🏈 NFL scores: ✅\n"
+        "🏆 All 32 NFL standings: ✅\n"
+        "📰 ESPN NFL headlines: ✅\n"
+        "🚨 Favorite-team game alert: ✅"
+    )
+
+    print(
+        "========================================"
+    )
+
+    print(
+        "FULL NFL BOT TEST COMPLETE"
+    )
+
+    print(
+        "========================================"
+    )
+
+
+# ============================================================
+# WEB SERVICE / HEALTH CHECK
+# ============================================================
+
+async def health_check(request):
+
+    return web.Response(
+        text="NFL Discord Bot is online."
+    )
+
+
+async def start_web_server():
+
+    app = web.Application()
+
+    # --------------------------------------------------------
+    # HOME PAGE
+    # --------------------------------------------------------
+
+    app.router.add_get(
+        "/",
+        health_check
+    )
+
+    # --------------------------------------------------------
+    # HEALTH CHECK
+    # --------------------------------------------------------
+
+    app.router.add_get(
+        "/health",
+        health_check
+    )
+
+    # --------------------------------------------------------
+    # HOSTING SERVICE PORT
+    # --------------------------------------------------------
+
+    port = int(
+        os.getenv(
+            "PORT",
+            "8080"
+        )
+    )
+
+    runner = web.AppRunner(
+        app
+    )
+
+    await runner.setup()
+
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        port
+    )
+
+    await site.start()
+
+    print(
+        "========================================"
+    )
+
+    print(
+        f"WEB SERVER RUNNING ON PORT {port}"
+    )
+
+    print(
+        "Health check: /health"
+    )
+
+    print(
+        "========================================"
+    )
+
+    return runner
+
+
+# ============================================================
+# CLEANUP
+# ============================================================
+
+async def cleanup():
+
+    global http_session
+
+    # --------------------------------------------------------
+    # CLOSE ESPN SESSION
+    # --------------------------------------------------------
+
+    if (
+        http_session is not None
+        and not http_session.closed
+    ):
+
+        await http_session.close()
+
+        print(
+            "ESPN HTTP session closed."
+        )
+
+    # --------------------------------------------------------
+    # CLOSE DISCORD BOT
+    # --------------------------------------------------------
+
+    if not bot.is_closed():
+
+        await bot.close()
+
+        print(
+            "Discord bot closed."
+        )
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+async def main():
+
+    print("")
+    print(
+        "========================================"
+    )
+
+    print(
+        "       STARTING NFL DISCORD BOT"
+    )
+
+    print(
+        "========================================"
+    )
+
+    print(
+        "Starting web service..."
+    )
+
+    print(
+        "Starting Discord bot..."
+    )
+
+    print(
+        "========================================"
+    )
+
+    web_runner = None
+
+    try:
+
+        # ----------------------------------------------------
+        # START WEB SERVER
+        # ----------------------------------------------------
+
+        web_runner = await start_web_server()
+
+        # ----------------------------------------------------
+        # START DISCORD
+        # ----------------------------------------------------
+
+        await bot.start(
+            TOKEN
+        )
+
+    except KeyboardInterrupt:
+
+        print(
+            "Bot stopped by keyboard interrupt."
+        )
+
+    except Exception as error:
+
+        print(
+            f"Fatal bot error: {error}"
+        )
+
+        raise
+
+    finally:
+
+        # ----------------------------------------------------
+        # STOP WEB SERVER
+        # ----------------------------------------------------
+
+        if web_runner is not None:
+
+            await web_runner.cleanup()
+
+            print(
+                "Web server stopped."
+            )
+
+        # ----------------------------------------------------
+        # CLEANUP EVERYTHING
+        # ----------------------------------------------------
+
+        await cleanup()
+
+
+# ============================================================
+# START PROGRAM
+# ============================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        asyncio.run(
+            main()
+        )
+
+    except KeyboardInterrupt:
+
+        print(
+            "NFL Discord bot stopped."
+        )
